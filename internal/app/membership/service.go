@@ -5,11 +5,11 @@ import (
 	"errors"
 	"log/slog"
 
+	appcore "projecttemp/internal/app"
 	"projecttemp/internal/module/payment"
 	"projecttemp/internal/module/user"
 	"projecttemp/internal/pkg/logger"
 	"projecttemp/internal/pkg/response"
-	"projecttemp/internal/port"
 )
 
 // Result 支付履约（标已付 + 升 VIP）结果。
@@ -20,15 +20,13 @@ type Result struct {
 
 // Service 跨 module 应用用例：支付成功并开通会员（本地事务）。
 type Service struct {
-	tx       port.TxManager
 	payments payment.Repository
 	users    user.Repository
 	log      *slog.Logger
 }
 
-func NewService(tx port.TxManager, payments payment.Repository, users user.Repository) *Service {
+func NewService(payments payment.Repository, users user.Repository) *Service {
 	return &Service{
-		tx:       tx,
 		payments: payments,
 		users:    users,
 		log:      logger.Module("app.membership"),
@@ -43,7 +41,7 @@ func (s *Service) ActivateByPayment(ctx context.Context, actorID, paymentID int6
 	}
 
 	var out *Result
-	err := s.tx.WithinTx(ctx, func(ctx context.Context) error {
+	err := appcore.CurrentRuntime().WithinTx(ctx, func(ctx context.Context) error {
 		p, err := s.payments.FindByID(ctx, paymentID)
 		if err != nil {
 			return err

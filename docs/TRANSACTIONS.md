@@ -1,125 +1,110 @@
-# 本地事务与跨 module 一致性
+# 本地事务与提交后动作
 
-本模板使用 **同一 Postgres + 同一 ent.Client**。  
-module 在代码上垂直分片，**并不**等于分库；跨 module 的强一致写通过 **共享事务（Unit of Work）** 完成。
+模板默认使用同一个 Postgres 与根 `ent.Client`。module 是代码分层，不代表分库；跨 module 写入通过共享的本地事务保证一致性。
 
-## 1. 核心组件
+## 组成
 
 | 组件 | 位置 | 职责 |
 |------|------|------|
-| `port.TxManager` | `internal/port/tx.go` | 业务/app 依赖的事务端口 |
-| `database.TxManager` | `internal/infra/database/tx.go` | ent 实现：Begin/Commit/Rollback |
-| `database.ClientFrom` | 同上 | repo 从 ctx 取当前 `*ent.Client`（事务内或根 Client） |
-| 用例入口 | 优先 `internal/app/...` | 唯一决定何时 `WithinTx` |
+| `app.Runtime` | `internal/app/runtime.go` | 保存进程级共享能力，启动时初始化一次 |
+| `port.TxManager` | `internal/port/tx.go` | 声明 `WithinTx` 与 `AfterCommit` 能力 |
+| `database.db` | `internal/infra/database` | 基于 ent 实现事务、Client 选择和提交后回调 |
+| app 用例 | `internal/app/*` | 决定事务边界并编排跨 module 写入 |
+| module repo | `internal/module/*/repo` | 通过 `Cli(ctx)` 自动使用根 Client 或事务 Client |
+
+`Runtime` 是全局单例，但只保存线程安全的根 `TxManager`。当前事务、事务 Client 和提交后回调都保存在请求 `context` 中，不是全局状态，因此不同请求不会共享事务。
+
+启动时初始化：
+
+```go
+if err := app.InitRuntime(app.Runtime{TxManager: db}); err != nil {
+    logger.Fatal("init app runtime failed", logger.FieldErr, err)
+}
+```
+
+## 跨 module 事务
+
+只有 app 用例决定何时开启事务。模板中的会员履约示例：
+
+```go
+err := app.CurrentRuntime().WithinTx(ctx, func(txCtx context.Context) error {
+    paid, err := payments.MarkPaid(txCtx, paymentID)
+    if err != nil {
+        return err
+    }
+    _, err = users.SetVIP(txCtx, paid.UserID, true)
+    return err
+})
+```
+
+执行过程：
 
 ```text
-WithinTx(ctx)
-  ├─ begin *ent.Tx（若尚未在事务中）
-  ├─ ctx' = WithClient(tx.Client())
-  ├─ repoA.Write(ctx')  → ClientFrom → 同一 Tx
-  ├─ repoB.Write(ctx')  → ClientFrom → 同一 Tx
-  └─ commit / rollback
+CurrentRuntime().WithinTx(ctx)
+  ├─ Begin ent.Tx
+  ├─ txCtx 保存事务 Client 与 AfterCommit 队列
+  ├─ paymentRepo.Write(txCtx) → Cli(txCtx) → 事务 Client
+  ├─ userRepo.Write(txCtx)    → Cli(txCtx) → 同一事务 Client
+  ├─ 失败或 panic → Rollback，丢弃 AfterCommit 队列
+  └─ Commit 成功 → 使用原始非事务 ctx 执行 AfterCommit 队列
 ```
 
-## 2. 规则（必须遵守）
+嵌套 `WithinTx` 不创建新事务，而是复用最外层事务。模板不提供 savepoint，因此内层成功不代表事务已经提交，任意外层错误仍会回滚全部写入。
 
-1. **所有** `module/*/repo` 通过 `database.ClientFrom(ctx, r.client)` 取 Client，禁止写死只用字段 `r.client` 而忽略 ctx。  
-2. **禁止**在 repo 内 `Begin/Commit`；事务边界上移到用例。  
-3. **一个业务动作只开一层逻辑事务**：由 app（或单 module 多写 Service）调用 `WithinTx`。  
-4. 嵌套 `WithinTx` **复用**外层事务（已实现），但不要依赖“每个 Service 自己包一层”的隐式约定——所有权应清晰。  
-5. 事务内 **不要** 调用外部 HTTP、长耗时消息、不确定的分布式锁等待；外部副作用放提交之后，并保证幂等。  
-6. module 的 Service 若希望被 app 编进事务：写方法 **自身不再开事务**，只调 repo（tx-safe）。
+## AfterCommit
 
-## 3. 调用关系选择
-
-| 需求 | 做法 |
-|------|------|
-| 跨 module **查询** / 非原子流程 | 调对方 **Service** |
-| 跨 module **强一致写** | **app 用例** + `WithinTx` + 各方 **Repository**（或 tx-safe Service 方法） |
-| 单 module 内多表原子写 | 该 module Service 注入 `TxManager` 后 `WithinTx`，不必建 app |
-| 跨库 / 未来独立服务 | 本地事务 + Outbox / 领域事件，最终一致（本模板不内置消息总线） |
-
-> 旧约定「跨 module 只调 Service」仍然适用于非事务路径。  
-> 强一致写路径允许 app **依赖多个 module 的 Repository 接口**（仍不依赖 `repo` 实现包）。
-
-用例层在 `app`（含 `*Request`）；module 仅领域+repo。本仓库已实现 POC：`app/membership.ActivateByPayment` + `POST /api/membership/activate`（HTTP 方案 C，见 [HTTP_LAYOUT.md](HTTP_LAYOUT.md)）。
-
-## 4. 完整示例：支付升会员
-
-假设已有 `payment` 与 `user` 两个 module（示意代码，非仓库内实体）。
-
-### 4.1 Repository 均走 ClientFrom
+数据写入成功后需要删除缓存、记录成功事件或触发轻量通知时，由拥有该业务规则的方法登记：
 
 ```go
-func (r *OrderRepo) MarkPaid(ctx context.Context, id int64) error {
-    c := database.ClientFrom(ctx, r.client)
-    return c.PaymentOrder.UpdateOneID(id).SetStatus("paid").Exec(ctx)
+out, err := repo.Update(ctx, params)
+if err != nil {
+    return nil, err
 }
+
+app.CurrentRuntime().AfterCommit(ctx, func(commitCtx context.Context) {
+    invalidateCache(commitCtx)
+})
+return out, nil
 ```
 
-### 4.2 app 用例
+| 调用场景 | 行为 |
+|----------|------|
+| 不在事务中 | 单条数据库语句已由 autocommit 提交，回调立即执行 |
+| 位于事务中 | 回调加入当前事务队列，最外层 Commit 成功后执行 |
+| 事务回滚 | 回调被丢弃 |
+| 嵌套事务 | 回调归属最外层事务，只在最终 Commit 后执行 |
 
-```go
-package membership
+因此业务方法可以自行维护缓存规则，调用方不需要知道它是独立执行还是参与外层事务。
 
-type UpgradeService struct {
-    tx      port.TxManager
-    orders  payment.Repository
-    users   user.Repository
-}
+`AfterCommit` 是进程内最佳努力机制：数据库提交后若进程立即崩溃，尚未执行的回调会丢失。缓存可以依赖 TTL 兜底；必须可靠投递的业务事件应使用事务 Outbox。
 
-func NewUpgradeService(tx port.TxManager, orders payment.Repository, users user.Repository) *UpgradeService {
-    return &UpgradeService{tx: tx, orders: orders, users: users}
-}
+## 如何接入新事务用例
 
-func (s *UpgradeService) OnPaid(ctx context.Context, userID, orderID int64) error {
-    return s.tx.WithinTx(ctx, func(ctx context.Context) error {
-        if err := s.orders.MarkPaid(ctx, orderID); err != nil {
-            return err
-        }
-        // 领域字段按实际 schema 扩展；此处表达「与 MarkPaid 同事务」
-        _, err := s.users.Update(ctx, userID, user.UpdateRepoParams{
-            // Nickname: ... 或专用 ActivateMembership
-        })
-        return err
-    })
-}
-```
+1. 在 module 定义 Repository 接口，并在 repo 实现中统一通过 `Cli(ctx)` 访问 ent。
+2. 在 app 用例中通过 `app.CurrentRuntime().WithinTx` 定义原子边界。
+3. 将回调收到的 `txCtx` 传给所有参与事务的 Repository 或 tx-safe 方法。
+4. 将缓存失效等副作用登记到 `AfterCommit`。
+5. 在 `cmd/server` 只装配 repo 和 Service；不再给每个 Service 单独传入 `TxManager`。
 
-### 4.3 cmd 装配
+## 约束
 
-```go
-txm := database.NewTxManager(db.Client)
-userRepo := userrepo.New(db.Client)
-payRepo := paymentrepo.New(db.Client)
+1. repo 不得自行 Begin、Commit 或 Rollback。
+2. 事务回调中的所有调用必须继续传递收到的 `txCtx`。
+3. 不要在事务中启动 goroutine，也不要把 `txCtx` 保存到事务之外。
+4. LLM、外部 HTTP、长等待、缓存操作和异步任务应放在事务外或 `AfterCommit` 中。
+5. 单次原子 SQL、只读操作不必额外套事务。
+6. Runtime 必须由启动入口初始化；当前事务绝不能存入 Runtime 或其他全局变量。
 
-userSvc := user.NewService(userRepo)
-upgradeSvc := membership.NewUpgradeService(txm, payRepo, userRepo)
+## 测试建议
 
-// httpapi 注册时注入 upgradeSvc
-```
+- Runtime：空 TxManager、正常初始化、重复初始化。
+- database：根 Client、事务 Client、事务外立即回调、事务内延迟回调。
+- 集成测试：第二步写入失败时，断言所有写入均被回滚且 AfterCommit 未执行。
+- 嵌套事务：断言只开启一个事务，回调只在最外层 Commit 后执行。
 
-### 4.4 失败语义
+## 常见错误
 
-- `MarkPaid` 成功但 `users.Update` 失败 → **整笔回滚**，订单不会保持 paid。  
-- 回调重试必须 **幂等**（已 paid / 已是会员则成功返回）。
-
-## 5. 反模式
-
-| 反模式 | 问题 |
-|--------|------|
-| `payment.Service` 开事务写完再调 `user.Service`（对方再用根 Client 写） | 不是同一事务，中途崩溃会双写不一致 |
-| repo 直接依赖另一个 module 的 repo 实现 | 破坏边界，难测、易循环依赖 |
-| 事务里调支付渠道 HTTP 并等待 | 长事务锁行、超时放大 |
-| 为每个 module 创建独立 `ent.Client`/库却指望本地事务 | 做不到；应事件驱动 |
-
-## 6. 与缓存
-
-- 读：可继续 `port.Cache`；注意事务未提交前不要把脏数据写入缓存。  
-- 写：在 **Commit 成功之后** 再 `Cache.Delete`；或用 Outbox 延后失效。
-
-## 7. 测试建议
-
-- 单测 `ClientFrom` / 嵌套复用（见 `infra/database/tx_test.go`）。  
-- 集成测：`WithinTx` 中第二步返回 error，断言两表均无提交（需本机 Postgres）。  
-- app 用例：对 Repository 打假实现，断言调用顺序与错误传播。
+- 在事务回调中误用原始 `ctx`，导致某个 repo 使用根 Client。
+- Commit 前删除缓存，其他请求可能把旧数据重新写回缓存。
+- 在 `AfterCommit` 中继续使用 `txCtx`，访问已经结束的事务 Client。
+- 把需要可靠投递的消息仅放在内存回调中。

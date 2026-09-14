@@ -10,21 +10,17 @@ import (
 	"projecttemp/internal/module/payment"
 )
 
-// PaymentRepo 支付单持久化适配器（ClientFrom 支持外层事务）。
+// PaymentRepo 支付单持久化适配器（Cli 支持外层事务）。
 type PaymentRepo struct {
-	client *ent.Client
+	database.DB
 }
 
-func New(client *ent.Client) *PaymentRepo {
-	return &PaymentRepo{client: client}
-}
-
-func (r *PaymentRepo) ent(ctx context.Context) *ent.Client {
-	return database.ClientFrom(ctx, r.client)
+func New(db database.DB) *PaymentRepo {
+	return &PaymentRepo{DB: db}
 }
 
 func (r *PaymentRepo) Create(ctx context.Context, in payment.CreateRepoParams) (*payment.Payment, error) {
-	row, err := r.ent(ctx).Payment.Create().
+	row, err := r.Cli(ctx).Payment.Create().
 		SetUserID(in.UserID).
 		SetMethod(toEntMethod(in.Method)).
 		SetStatus(entpay.StatusPending).
@@ -38,7 +34,7 @@ func (r *PaymentRepo) Create(ctx context.Context, in payment.CreateRepoParams) (
 }
 
 func (r *PaymentRepo) FindByID(ctx context.Context, id int64) (*payment.Payment, error) {
-	row, err := r.ent(ctx).Payment.Get(ctx, id)
+	row, err := r.Cli(ctx).Payment.Get(ctx, id)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			return nil, nil
@@ -49,7 +45,7 @@ func (r *PaymentRepo) FindByID(ctx context.Context, id int64) (*payment.Payment,
 }
 
 func (r *PaymentRepo) MarkPaid(ctx context.Context, id int64) (*payment.Payment, error) {
-	c := r.ent(ctx)
+	c := r.Cli(ctx)
 	row, err := c.Payment.Get(ctx, id)
 	if err != nil {
 		if ent.IsNotFound(err) {
@@ -93,7 +89,7 @@ func (r *PaymentRepo) ListByUser(ctx context.Context, userID int64, limit int) (
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	rows, err := r.ent(ctx).Payment.Query().
+	rows, err := r.Cli(ctx).Payment.Query().
 		Where(entpay.UserIDEQ(userID)).
 		Order(ent.Desc(entpay.FieldID)).
 		Limit(limit).

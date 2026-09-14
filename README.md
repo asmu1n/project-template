@@ -12,7 +12,7 @@
 | 业务可扩展   | 用例与 `*Request` 在 `app/`；领域+repo 在 `module/`                |
 | 依赖清晰     | app/module 依赖 `port`；不直接依赖 Redis/DB 实现细节               |
 | 改动半径可控 | HTTP 在 `httpapi/api`；用例在 app；持久化在 module                 |
-| 跨域强一致   | app 内 `TxManager.WithinTx` + 多 Repository；`ClientFrom`          |
+| 跨域强一致   | 全局 `app.Runtime` + 多 Repository；repo 统一使用 `Cli(ctx)`       |
 | 入口干净     | `cmd/*` 只做装配与生命周期，不写业务规则                           |
 | 公共代码克制 | `pkg` 只放与具体业务无关的工具；业务逻辑不要下沉                   |
 
@@ -84,9 +84,9 @@ cmd/server
                                 │
                     ┌───────────┼───────────┐
                     ▼           ▼           ▼
-              module repos   port.TxManager
+              module repos   app.Runtime
                     │           │
-                    └──── ClientFrom(ctx) 同一 ent Tx
+                    └──── Cli(ctx) 同一 ent Tx
                     ▲
  infra 实现 port（TxManager / Cache / Locker …）
 ```
@@ -97,7 +97,7 @@ cmd/server
 2. **用例只在 `app`**；`*Request` 放 app，Handler 直接 Bind。  
 3. **module 无 Service**：仅实体、领域工具、Repository、repo。  
 4. `app` 依赖 module 接口与 `port`；**不要** import `infra` / `httpapi`。  
-5. `module/*/repo` 用 `ClientFrom`；事务仅在 app `WithinTx`。  
+5. `module/*/repo` 用 `Cli(ctx)`；事务仅在 app `CurrentRuntime().WithinTx`。
 6. `module` **不**依赖 `app`。
 
 ---
@@ -114,7 +114,8 @@ POST /api/payments
 
 POST /api/membership/activate
   → Bind app/membership.ActivateRequest
-  → app/membership.Service.WithinTx
+  → app/membership.Service
+      → app.CurrentRuntime().WithinTx
        → payment.Repository + user.Repository
 ```
 
@@ -185,7 +186,7 @@ swag init -g cmd/server/main.go -o docs/api/swagger --parseDependency --parseInt
 
 ### A. 新增业务模块（单域，推荐路径）
 
-1. `module/<name>/`：实体 + Repository + repo（`ClientFrom`）。  
+1. `module/<name>/`：实体 + Repository + repo（`Cli(ctx)`）。
 2. `app/<name>/`：`*Request` + Service 用例。  
 3. `httpapi/api/<name>/`：Handler + Registrar（只依赖 app）。  
 4. `ent/schema` + `go generate`（如需新表）。  
@@ -194,23 +195,23 @@ swag init -g cmd/server/main.go -o docs/api/swagger --parseDependency --parseInt
 ### B. 在已有模块内加接口
 
 1. `module/<name>`：模型 / Service 方法 / 如需则扩展 `Repository` 接口。  
-2. `module/<name>/repo`：实现仓储方法（走 `ClientFrom`）。  
+2. `module/<name>/repo`：实现仓储方法（走 `Cli(ctx)`）。
 3. `httpapi/api/<name>`：Handler + Swagger + `Registrar.RegisterRoutes`。  
 4. `cmd`：把新 Registrar 加入 `RegisterRouter`（注意是否需 `AuthRequired`）。  
 
 ### C. 跨 module 原子用例（强一致写）
 
-1. 在 `internal/app/<usecase>/` 编写应用服务，注入 `port.TxManager` + 各 module 的 **Repository 接口**。  
-2. 入口方法内 `tx.WithinTx(ctx, func(ctx) error { ... })`。  
+1. 在 `internal/app/<usecase>/` 编写应用服务并注入各 module 的 **Repository 接口**。
+2. 入口方法内调用 `app.CurrentRuntime().WithinTx(ctx, func(txCtx) error { ... })`。
 3. 在 `internal/httpapi/api/<usecase>/` 写 Handler，**只依赖 app.Service**。  
-4. `cmd` 装配 TxManager / repos / app.Service，并注册对应 Registrar。  
+4. `cmd` 初始化 `app.Runtime`、装配 repos / app.Service，并注册对应 Registrar。
 5. 详见 [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md)、[docs/HTTP_LAYOUT.md](docs/HTTP_LAYOUT.md)。
 
 ### D. 需要缓存 / 分布式锁 / 事务
 
 - 缓存 / 锁：业务侧 `port.Cache` / `port.Locker`；实现在 `infra/cache`、`infra/lock`。  
-- 事务：业务/app 侧 `port.TxManager`；实现在 `infra/database`（`NewTxManager`）。  
-- Service / app **不要** import infra；仅 `repo` 为参与事务可使用 `database.ClientFrom`。
+- 事务：业务/app 侧通过全局 `app.Runtime` 使用 `port.TxManager`；实现在 `infra/database`。
+- Service / app **不要** import infra；仅 `repo` 为参与事务可使用 `database.DB.Cli(ctx)`。
 
 ---
 
@@ -233,13 +234,13 @@ swag init -g cmd/server/main.go -o docs/api/swagger --parseDependency --parseInt
 
 ## 8. 协作约定（简）
 
-1. **优先在对应 module 内闭环**；跨模块只读/非原子走 Service；跨模块强一致写走 **app + TxManager**。  
+1. **优先在对应 module 内闭环**；跨模块只读/非原子走 Service；跨模块强一致写走 **app Runtime + TxManager**。
 2. **生成代码**（`ent/*` 非 schema、`docs/api/swagger`）不要手改业务逻辑；改源再生成。  
 3. **PR 粒度**：一个业务能力尽量带齐 service + handler + repo（及必要测试），便于评审。  
 4. **命名**：新 module / app 用例用小写业务名；HTTP 子包可用 `userhttp` 这类包名，避免与 `net/http` 冲突。  
 5. **日志**：新写路径用 `logger.Module` + `purpose` + 稳定 `event`；可预期 `BizError` 不打 Error；系统错误由 `httpapi.HTTPErrorHandler` 边界记一次（见 [logger README](internal/pkg/logger/README.md)）。  
 6. **HTTP**：Handler 成功 `return c.JSON(http.StatusOK, response.OK(data))`；失败 `return err`（`BizError` / bind / validate），由全局错误处理写成统一响应体。  
-7. **事务**：repo 必须 `ClientFrom`；只在用例入口 `WithinTx`；事务内不做远程 IO（见 [TRANSACTIONS](docs/TRANSACTIONS.md)）。
+7. **事务**：repo 必须使用 `Cli(ctx)`；只在用例入口 `WithinTx`；事务内不做远程 IO（见 [TRANSACTIONS](docs/TRANSACTIONS.md)）。
 
 ---
 
@@ -250,7 +251,7 @@ swag init -g cmd/server/main.go -o docs/api/swagger --parseDependency --parseInt
 | [internal/module/README.md](internal/module/README.md)         | 业务模块目录约定                      |
 | [internal/app/README.md](internal/app/README.md)               | 跨 module 应用层约定                  |
 | [docs/HTTP_LAYOUT.md](docs/HTTP_LAYOUT.md)                     | **HTTP 方案 C（传输层集中）**         |
-| [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md)                   | **本地事务与跨 module 一致性**        |
+| [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md)                   | **事务、Runtime 与提交后动作**         |
 | [internal/pkg/README.md](internal/pkg/README.md)               | 公共库边界                            |
 | [internal/pkg/logger/README.md](internal/pkg/logger/README.md) | **结构化日志约定与 event 表**         |
 | [docs/REDIS_CACHE.md](docs/REDIS_CACHE.md)                     | **项目级 Redis / 缓存策略**（总览）   |

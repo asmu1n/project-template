@@ -10,7 +10,7 @@ internal/module/<name>/
   model.go          # 实体
   repository.go     # Repository + *RepoParams
   password.go 等    # 可选领域工具
-  repo/             # ent 适配器（ClientFrom）
+  repo/             # ent 适配器（通过 Cli(ctx) 选择 Client）
 ```
 
 | 模块 | 内容 |

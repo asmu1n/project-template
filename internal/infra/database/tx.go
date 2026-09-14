@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"projecttemp/ent"
@@ -10,50 +11,68 @@ import (
 
 type txCtxKey struct{}
 
-// txManager 基于 ent 的本地事务实现，满足 port.txManager。
-type txManager struct {
-	client *ent.Client
+type txState struct {
+	client      *ent.Client
+	afterCommit []port.AfterCommitFunc
 }
 
-// NewTxManager 使用根 Client 创建事务管理器。
-func NewTxManager(client *ent.Client) port.TxManager {
-	return &txManager{client: client}
+func txStateFrom(ctx context.Context) *txState {
+	state, _ := ctx.Value(txCtxKey{}).(*txState)
+	return state
 }
 
-// ClientFrom 解析当前应使用的 ent Client：
-// 若 ctx 由 WithinTx 注入了事务 Client 则用之，否则回退到 fallback（通常是进程级根 Client）。
-// 所有 module/*/repo 写读均应经此函数取 Client，以便跨 module 共享事务。
-func ClientFrom(ctx context.Context, fallback *ent.Client) *ent.Client {
-	if c, ok := ctx.Value(txCtxKey{}).(*ent.Client); ok && c != nil {
-		return c
+// Cli 返回事务上下文中的 Client；不在事务中时返回根 Client。
+func (db *db) Cli(ctx context.Context) *ent.Client {
+	if state := txStateFrom(ctx); state != nil {
+		return state.client
 	}
-	return fallback
+	return db.Client
 }
 
-// WithinTx 实现 port.TxManager。
-func (m *txManager) WithinTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	if m == nil || m.client == nil {
-		return fmt.Errorf("database: nil tx manager")
+// AfterCommit 在事务中登记提交后回调；没有事务时立即执行。
+func (db *db) AfterCommit(ctx context.Context, fn port.AfterCommitFunc) {
+	if fn == nil {
+		return
 	}
-	// 已在事务中：复用，支持嵌套调用。
-	if _, ok := ctx.Value(txCtxKey{}).(*ent.Client); ok {
+	if state := txStateFrom(ctx); state != nil {
+		state.afterCommit = append(state.afterCommit, fn)
+		return
+	}
+	fn(ctx)
+}
+
+// WithinTx 开启本地事务；嵌套调用复用最外层事务。
+func (db *db) WithinTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	if db == nil || db.Client == nil {
+		return fmt.Errorf("database: nil transaction manager")
+	}
+	if txStateFrom(ctx) != nil {
 		return fn(ctx)
 	}
 
-	tx, err := m.client.Tx(ctx)
+	tx, err := db.Client.Tx(ctx)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
+	// Commit 后再次 Rollback 只会返回事务已结束；忽略即可。该 defer 同时覆盖 panic。
+	defer func() {
+		_ = tx.Rollback()
+	}()
 
-	txCtx := context.WithValue(ctx, txCtxKey{}, tx.Client())
+	state := &txState{client: tx.Client()}
+	txCtx := context.WithValue(ctx, txCtxKey{}, state)
 	if err := fn(txCtx); err != nil {
 		if rbErr := tx.Rollback(); rbErr != nil {
-			return fmt.Errorf("rollback after error: %v (original: %w)", rbErr, err)
+			return errors.Join(err, rbErr)
 		}
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit tx: %w", err)
+	}
+	// 回调使用原始 ctx，避免继续取得已经提交的事务 Client。
+	for _, callback := range state.afterCommit {
+		callback(ctx)
 	}
 	return nil
 }

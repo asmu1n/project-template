@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	appcore "projecttemp/internal/app"
 	"projecttemp/internal/app/auth"
 	"projecttemp/internal/app/membership"
 	apppay "projecttemp/internal/app/payment"
@@ -70,6 +71,9 @@ func main() {
 	if err := db.Migrate(ctx); err != nil {
 		logger.Fatal("migrate failed", logger.FieldErr, err)
 	}
+	if err := appcore.InitRuntime(appcore.Runtime{TxManager: db}); err != nil {
+		logger.Fatal("init app runtime failed", logger.FieldErr, err)
+	}
 
 	store, err := redis.NewSessionStore(&cfg.Redis, cfg.Session)
 	if err != nil {
@@ -86,14 +90,13 @@ func main() {
 	// locker := lock.New(redisClient)
 	// cacheClient := cache.New(redisClient)
 	_ = redisClient
-	txm := database.NewTxManager(db.Client)
-	userRepo := userrepo.New(db.Client)
-	payRepo := paymentrepo.New(db.Client)
+	userRepo := userrepo.New(db)
+	payRepo := paymentrepo.New(db)
 
 	authSvc := auth.NewService(userRepo)
 	userSvc := appuser.NewService(userRepo)
 	paymentSvc := apppay.NewService(payRepo)
-	membershipSvc := membership.NewService(txm, payRepo, userRepo)
+	membershipSvc := membership.NewService(payRepo, userRepo)
 
 	// 定时任务骨架：注册业务 job 后 Start
 	sched := scheduler.New()

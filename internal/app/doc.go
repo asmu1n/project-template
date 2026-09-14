@@ -2,7 +2,7 @@
 //
 //	httpapi/api → app.<usecase>.Service（Bind app.*Request）
 //	app         → module 的实体 / Repository 接口 / 领域工具
-//	module/*/repo → ent（ClientFrom）
+//	module/*/repo → ent（Cli(ctx)）
 //
-// module 不再提供 Service。跨域事务同样在 app（如 membership）内 WithinTx。
+// module 不再提供 Service。跨域事务由全局 Runtime 编排，事务状态通过 context 传播。
 package app
