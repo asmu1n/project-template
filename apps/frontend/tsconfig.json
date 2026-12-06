@@ -4,9 +4,7 @@
         "baseUrl": ".",
         "paths": {
             "@/*": ["./src/*"],
-            "@env": ["./envConfig.ts"],
-            "@repo/ui": ["../../packages/ui/index.ts"],
-            "@repo/ui/*": ["../../packages/ui/*"]
+            "@env": ["./envConfig.ts"]
         }
     },
     "files": [],

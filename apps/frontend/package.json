@@ -3,7 +3,7 @@
     "version": "0.1.0",
     "dependencies": {
         "@radix-ui/react-slot": "^1.2.4",
-        "@repo/ui-sdk": "0.0.0",
+        "@repo/ui-sdk": "workspace:*",
         "@tanstack/react-query": "^5.90.21",
         "@tanstack/react-router": "^1.159.5",
         "axios": "^1.13.6",
@@ -24,7 +24,7 @@
     },
     "devDependencies": {
         "@eslint/js": "^9.39.2",
-        "@repo/types": "1.0.0",
+        "@repo/types": "workspace:*",
         "@swc/react-compiler": "^1.15.11",
         "@tailwindcss/vite": "^4.1.18",
         "@tanstack/eslint-plugin-query": "^5.91.4",

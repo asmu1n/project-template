@@ -21,7 +21,6 @@ export default defineConfig(({ command, mode }) => {
         resolve: {
             alias: {
                 '@': resolve(__dirname, './src'),
-                '@ui-sdk': resolve(__dirname, '../../packages/ui-sdk/src'),
                 '@env': resolve(__dirname, './envConfig.ts')
             }
         }
